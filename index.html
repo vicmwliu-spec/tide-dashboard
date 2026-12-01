@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="build" content="1201-161541">
+<meta name="build" content="1201-161910">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -1632,7 +1632,7 @@ const _sb = supabase.createClient(SB_URL, SB_KEY);
 // times now meant a stale bundle rather than a bug. There is no build step to inject a
 // hash, so this is bumped by hand at commit time; it is shown in the sync badge and
 // mirrored into <meta name="build"> so curl can answer the same question without a browser.
-const RT_BUILD = '1201-161541';
+const RT_BUILD = '1201-161910';
 // This has now been diagnosed from reading twice and the second reading was wrong about which
 // window mattered. ?rtdebug=1 makes the one conversion that can go wrong observable instead.
 const RT_DEBUG = /[?&]rtdebug=1/.test(location.search);
@@ -2106,6 +2106,19 @@ function migrateAll(){
   migrateJournalNotebooks();
   // Last: it rewrites card HTML, so every migration that moves cards between shapes runs first.
   migrateTableWidths();
+  alignWeeklyOutlines();
+}
+// Every Weekly Outline leads with the "week starts on" day. This fixes tables written before the
+// setting drove them, and any synced from a device that hadn't caught up. If they already match,
+// it does nothing and saves nothing.
+function alignWeeklyOutlines(){
+  if(!D.cards||!D.cards.data) return;
+  let n=0;
+  Object.values(D.cards.data).forEach(bag=>{
+    if(!bag||typeof bag!=='object') return;
+    Object.keys(bag).forEach(k=>{ const v=rtRelayWeeksHTML(bag[k],WS()); if(v!==bag[k]){ bag[k]=v; n++; } });
+  });
+  if(n) save();
 }
 // Runs before migrateCardCols, which flows missing columns and would otherwise flow them in the
 // new units against widths still in the old ones.
