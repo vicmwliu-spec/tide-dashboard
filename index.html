@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="build" content="1126-231852">
+<meta name="build" content="1201-161541">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -1632,7 +1632,7 @@ const _sb = supabase.createClient(SB_URL, SB_KEY);
 // times now meant a stale bundle rather than a bug. There is no build step to inject a
 // hash, so this is bumped by hand at commit time; it is shown in the sync badge and
 // mirrored into <meta name="build"> so curl can answer the same question without a browser.
-const RT_BUILD = '1126-231852';
+const RT_BUILD = '1201-161541';
 // This has now been diagnosed from reading twice and the second reading was wrong about which
 // window mattered. ?rtdebug=1 makes the one conversion that can go wrong observable instead.
 const RT_DEBUG = /[?&]rtdebug=1/.test(location.search);
@@ -2954,9 +2954,11 @@ function weeklyTableHTML(weeks){
     `<col style="width: ${i?w:first}%;">`).join('')+'</colgroup>';
   const cell=(txt,hd)=>`<td contenteditable="true"${hd?' class="rt-hd"':''}>${txt||'<br>'}</td>`;
   let body='';
+  // Led by the "week starts on" setting.
+  const ab=['SUN','MON','TUE','WED','THU','FRI','SAT'],days=ab.map((_,i)=>ab[(WS()+i)%7]);
   for(let k=0;k<(weeks||4);k++){
-    body+='<tr>'+cell('',true)+WEEK_DAYS.map(d=>cell(d,true)).join('')+'</tr>';
-    body+=WEEK_ROWS.map(r=>'<tr>'+cell(r,true)+WEEK_DAYS.map(()=>cell('')).join('')+'</tr>').join('');
+    body+='<tr>'+cell('',true)+days.map(d=>cell(d,true)).join('')+'</tr>';
+    body+=WEEK_ROWS.map(r=>'<tr>'+cell(r,true)+days.map(()=>cell('')).join('')+'</tr>').join('');
   }
   // No data-wk: the first paint anchors it to the week containing today.
   return '<div class="rt-tw" contenteditable="false"><table class="rt-table rt-hopt rt-hr rt-hc rt-fixed rt-live">'
@@ -3830,7 +3832,22 @@ function _applyWeekRemap(oldWS,newWS,dryRun){
 function setWeekStart(ws){
   closeWeekStartMenu();
   const old=WS();
-  if(ws===old){ return }
+  const relay=()=>{
+    let n=0;
+    Object.values((D.cards&&D.cards.data)||{}).forEach(bag=>{
+      if(!bag||typeof bag!=='object') return;
+      Object.keys(bag).forEach(k=>{ const v=rtRelayWeeksHTML(bag[k],ws); if(v!==bag[k]){ bag[k]=v; n++; } });
+    });
+    return n;
+  };
+  // Picking the day already set still lines up any Weekly Outline written in another order.
+  if(ws===old){
+    const snap=JSON.parse(JSON.stringify((D.cards&&D.cards.data)||{}));
+    if(!relay()) return;
+    save(); render();
+    _showUndoToast(`Weekly Outline now starts on ${DOW[ws]}`,()=>{ if(D.cards) D.cards.data=snap; save(); render(); });
+    return;
+  }
   const n=_applyWeekRemap(old,ws,true);
   if(n.moved||n.merged){
     const bits=[`${n.moved} weekly ${n.moved===1?'entry moves':'entries move'} to the week that now covers ${n.moved===1?'its':'their'} days`];
@@ -3842,6 +3859,8 @@ function setWeekStart(ws){
     cards:JSON.parse(JSON.stringify((D.cards&&D.cards.data)||{}))};
   _applyWeekRemap(old,ws,false);
   D.weekStart=ws;
+  // Weekly Outline tables follow the setting too: each week block is re-led by the new day.
+  relay();
   save(); render();
   _showUndoToast(`Weeks now start on ${DOW[ws]}`,()=>{
     const u=_weekStartUndo; if(!u) return;
@@ -9605,10 +9624,9 @@ function rtStartQuarantine(){
 
 // ─── Live dates on a weekly table ────────────────────────────────
 // A week table is written by hand: a row of day names, then the rows you plan under them,
-// repeated for as many weeks as you keep. The day names are already there and already in
-// your order -- SAT first, where D.weekStart says Monday -- so the week is read off the
-// header row rather than imposed on it. That also keeps D.weekStart alone, which matters:
-// setWeekStart rekeys every stored weekly bag through _applyWeekRemap.
+// repeated for as many weeks as you keep. Painting reads the week off the header row, so a
+// table is never re-laid out just because it is drawn. Re-laying happens only in
+// setWeekStart, through rtRelayWeeks, when you pick a day in the settings menu.
 const _RT_DOW={SUN:0,MON:1,TUE:2,WED:3,THU:4,FRI:5,SAT:6,
                SUNDAY:0,MONDAY:1,TUESDAY:2,WEDNESDAY:3,THURSDAY:4,FRIDAY:5,SATURDAY:6};
 const _RT_MON=['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
@@ -9896,6 +9914,111 @@ function rtWeekTopUp(t,today,want){
     added=true;
   }
   return added;
+}
+
+// The week start changed: lead every week block with the new first day. Content stays with
+// the date it was written under, not the column it sat in. Going SAT-first to MON-first, a
+// block's SAT and SUN cells join the end of the week above. Weeks are rebuilt from the old
+// blocks' cells, so a new edge week can pick up a day or two. If that edge week ends up
+// with nothing written in it, it is dropped. If it has writing, it stays. Tables with
+// merged cells, or headers that don't name all seven days once, are left untouched rather
+// than guessed at.
+function _rtCellEmpty(td){
+  if(!td) return true;
+  if(td.querySelector('img,input,svg,hr,table')) return false;
+  return !(td.textContent||'').replace(/​/g,'').trim();
+}
+function rtRelayWeeks(t,ws,today){
+  const bs=rtLiveBlocks(t);
+  if(!bs.length) return false;
+  const now=_rtMid(today||new Date());
+  const width=bs[0].head.children.length;
+  let dayCols=null,ok=true;
+  bs.forEach(b=>{
+    const cols=Object.keys(b.days).map(Number).sort((a,z)=>a-z);
+    if(cols.length!==7||new Set(cols.map(c=>b.days[c])).size!==7) ok=false;
+    if(!dayCols) dayCols=cols; else if(cols.join()!==dayCols.join()) ok=false;
+    [b.head,...b.rows].forEach(r=>{
+      if(r.children.length!==width) ok=false;
+      [...r.children].forEach(td=>{ if(td.colSpan>1||td.rowSpan>1) ok=false; });
+    });
+  });
+  if(!ok) return false;
+  if(bs.every(b=>b.days[dayCols[0]]===ws)) return false;
+  // Anchors first: a block never painted has none yet, and its dates are what everything
+  // below is keyed on.
+  let prev=null;
+  bs.forEach(b=>{ b.start=rtLiveAnchor(b,prev,now); prev=b.start; });
+  // date -> where it is written now
+  const at={};
+  bs.forEach((b,bi)=>{
+    const first=b.days[dayCols[0]];
+    dayCols.forEach(ci=>{
+      const d=_rtAddDays(b.start,(((b.days[ci]-first)%7)+7)%7);
+      at[_rtISO(d)]={bi,ci};
+    });
+  });
+  const hidden=new Set();
+  t.querySelectorAll('td.rt-hidc').forEach(td=>hidden.add(td.cellIndex));
+  const lastDay=_rtAddDays(bs[bs.length-1].start,6);
+  const weeks=[];
+  for(let s=rtWeekStartOn(bs[0].start,ws);s<=lastDay;s=_rtAddDays(s,7)){
+    // The old block holding most of this week lends it its labels and its row count.
+    const mid=at[_rtISO(_rtAddDays(s,3))];
+    const major=bs[mid?mid.bi:(s<bs[0].start?0:bs.length-1)];
+    const srcs=new Set([major]);
+    for(let k=0;k<7;k++){ const a=at[_rtISO(_rtAddDays(s,k))]; if(a) srcs.add(bs[a.bi]); }
+    const nRows=Math.max(...[...srcs].map(b=>b.rows.length));
+    const head=major.head.cloneNode(true);
+    head.dataset.wk=_rtISO(s);
+    dayCols.forEach((ci,k)=>{
+      const dow=(ws+k)%7;
+      const from=[...major.head.children].find((td,i)=>major.days[i]===dow);
+      head.replaceChild(from.cloneNode(true),head.children[ci]);
+    });
+    let filled=false;
+    const rows=[];
+    for(let j=0;j<nRows;j++){
+      const base=major.rows[j]||[...srcs].find(b=>b.rows[j]).rows[j];
+      const tr=base.cloneNode(true);
+      dayCols.forEach((ci,k)=>{
+        const a=at[_rtISO(_rtAddDays(s,k))];
+        const src=a&&bs[a.bi].rows[j]&&bs[a.bi].rows[j].children[a.ci];
+        let td;
+        if(src){ td=src.cloneNode(true); if(!_rtCellEmpty(td)) filled=true; }
+        else { td=tr.children[ci].cloneNode(false); td.innerHTML='<br>'; }
+        tr.replaceChild(td,tr.children[ci]);
+      });
+      rows.push(tr);
+    }
+    weeks.push({head,rows,filled});
+  }
+  // One extra week appears when the old ones are split across the new boundary. Drop an empty
+  // edge week, the leading one first, since it lies further in the past.
+  if(weeks.length>bs.length){
+    if(!weeks[0].filled) weeks.shift();
+    else if(!weeks[weeks.length-1].filled) weeks.pop();
+  }
+  const body=t.tBodies[0];
+  const anchor=bs[0].head;
+  weeks.forEach(w=>{
+    [w.head,...w.rows].forEach(tr=>{
+      [...tr.children].forEach((td,i)=>_rtMark(td,'rt-hidc',hidden.has(i)));
+      body.insertBefore(tr,anchor);
+    });
+  });
+  bs.forEach(b=>[b.head,...b.rows].forEach(r=>r.remove()));
+  rtWeekTopUp(t,now,4);
+  return true;
+}
+// The same, over stored card HTML -- which is where the tables live while setWeekStart runs.
+function rtRelayWeeksHTML(html,ws){
+  if(typeof html!=='string'||html.indexOf('rt-live')<0) return html;
+  const box=document.createElement('div');
+  box.innerHTML=html;
+  let changed=false;
+  box.querySelectorAll('.rt-table.rt-live').forEach(t=>{ if(rtRelayWeeks(t,ws)) changed=true; });
+  return changed?box.innerHTML:html;
 }
 
 // Paint every live table on the page. Kept out of rtFreezeTables deliberately: that function
